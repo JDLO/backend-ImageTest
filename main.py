@@ -25,6 +25,7 @@ app = FastAPI(
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
 DEFAULT_MODEL = "gemma4"
+DEFAULT_OLLAMA_TIMEOUT = 240.0
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 EXTRACTION_PROMPT = """Eres un sistema experto en extracción de datos de facturas manuscritas e impresas.
@@ -201,6 +202,7 @@ def query_ollama_vision(
     image_bytes: bytes,
     model: str = DEFAULT_MODEL,
     response_format=INVOICE_SCHEMA,
+    ollama_timeout: Optional[float] = None,
 ) -> str:
     """Envía la imagen en base64 y el prompt a Ollama y retorna la respuesta generada."""
     image_b64 = base64.b64encode(image_bytes).decode("utf-8")
@@ -215,8 +217,10 @@ def query_ollama_vision(
     if response_format is not None:
         payload["format"] = response_format
 
+    timeout = DEFAULT_OLLAMA_TIMEOUT if ollama_timeout is None else ollama_timeout
+
     try:
-        response = requests.post(OLLAMA_URL, json=payload, timeout=180)
+        response = requests.post(OLLAMA_URL, json=payload, timeout=timeout)
         response.raise_for_status()
         return response.json().get("response", "")
     except requests.exceptions.RequestException as e:
@@ -385,10 +389,20 @@ async def analyze_invoice(
     instruccion_extra: Optional[str] = Form(
         None, description="Instrucción adicional opcional para el modelo"
     ),
+    ollama_timeout: Optional[float] = Form(
+        None,
+        description="Límite de tiempo en segundos contra Ollama. Opcional; si se omite, se usa el valor por defecto.",
+    ),
 ):
     """
     Recibe la imagen de una factura, extrae sus datos con Ollama y devuelve un Excel (.xlsx).
     """
+    if ollama_timeout is not None and ollama_timeout <= 0:
+        raise HTTPException(
+            status_code=422,
+            detail="ollama_timeout debe ser un número mayor que 0.",
+        )
+
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(
             status_code=400,
@@ -407,6 +421,7 @@ async def analyze_invoice(
         prompt=prompt,
         image_bytes=image_bytes,
         model=model or DEFAULT_MODEL,
+        ollama_timeout=ollama_timeout,
     )
 
     try:
