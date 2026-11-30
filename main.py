@@ -1,4 +1,5 @@
 import io
+import os
 import re
 import json
 import base64
@@ -18,13 +19,18 @@ app = FastAPI(
     title="Ollama Gemma 4 Vision API",
     description=(
         "Backend en FastAPI que analiza la imagen de una factura con Gemma 4 en Ollama "
-        "y devuelve un archivo Excel con los datos extraídos."
+        "y devuelve un archivo Excel con los datos extraídos. "
+        "Incluye /analyze (Ollama local) y /analyze-remote (Ollama en la red de Tailscale)."
     ),
-    version="2.0.0",
+    version="2.1.0",
 )  
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
 DEFAULT_MODEL = "gemma4"
+REMOTE_OLLAMA_URL = os.getenv(
+    "OLLAMA_REMOTE_URL", "http://100.67.178.37:11434/api/generate"
+)
+REMOTE_DEFAULT_MODEL = "gemma4:latest"
 DEFAULT_OLLAMA_TIMEOUT = 240.0
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
@@ -203,6 +209,7 @@ def query_ollama_vision(
     model: str = DEFAULT_MODEL,
     response_format=INVOICE_SCHEMA,
     ollama_timeout: Optional[float] = None,
+    ollama_url: str = OLLAMA_URL,
 ) -> str:
     """Envía la imagen en base64 y el prompt a Ollama y retorna la respuesta generada."""
     image_b64 = base64.b64encode(image_bytes).decode("utf-8")
@@ -220,7 +227,7 @@ def query_ollama_vision(
     timeout = DEFAULT_OLLAMA_TIMEOUT if ollama_timeout is None else ollama_timeout
 
     try:
-        response = requests.post(OLLAMA_URL, json=payload, timeout=timeout)
+        response = requests.post(ollama_url, json=payload, timeout=timeout)
         response.raise_for_status()
         return response.json().get("response", "")
     except requests.exceptions.RequestException as e:
@@ -382,21 +389,15 @@ def build_excel_bytes(
     return buffer
 
 
-@app.post("/analyze")
-async def analyze_invoice(
-    file: UploadFile = File(..., description="Imagen de la factura (PNG, JPG, WEBP, etc.)"),
-    model: Optional[str] = Form(DEFAULT_MODEL, description="Nombre del modelo Ollama"),
-    instruccion_extra: Optional[str] = Form(
-        None, description="Instrucción adicional opcional para el modelo"
-    ),
-    ollama_timeout: Optional[float] = Form(
-        None,
-        description="Límite de tiempo en segundos contra Ollama. Opcional; si se omite, se usa el valor por defecto.",
-    ),
-):
-    """
-    Recibe la imagen de una factura, extrae sus datos con Ollama y devuelve un Excel (.xlsx).
-    """
+async def _analyze_invoice(
+    file: UploadFile,
+    model: Optional[str],
+    instruccion_extra: Optional[str],
+    ollama_timeout: Optional[float],
+    ollama_url: str,
+    default_model: str,
+) -> StreamingResponse:
+    """Lógica compartida por /analyze y /analyze-remote."""
     if ollama_timeout is not None and ollama_timeout <= 0:
         raise HTTPException(
             status_code=422,
@@ -420,8 +421,9 @@ async def analyze_invoice(
     raw_response = query_ollama_vision(
         prompt=prompt,
         image_bytes=image_bytes,
-        model=model or DEFAULT_MODEL,
+        model=model or default_model,
         ollama_timeout=ollama_timeout,
+        ollama_url=ollama_url,
     )
 
     try:
@@ -447,6 +449,59 @@ async def analyze_invoice(
         buffer,
         media_type=XLSX_MEDIA_TYPE,
         headers=headers,
+    )
+
+
+@app.post("/analyze")
+async def analyze_invoice(
+    file: UploadFile = File(..., description="Imagen de la factura (PNG, JPG, WEBP, etc.)"),
+    model: Optional[str] = Form(DEFAULT_MODEL, description="Nombre del modelo Ollama"),
+    instruccion_extra: Optional[str] = Form(
+        None, description="Instrucción adicional opcional para el modelo"
+    ),
+    ollama_timeout: Optional[float] = Form(
+        None,
+        description="Límite de tiempo en segundos contra Ollama. Opcional; si se omite, se usa el valor por defecto.",
+    ),
+):
+    """
+    Recibe la imagen de una factura, extrae sus datos con Ollama local y devuelve un Excel (.xlsx).
+    """
+    return await _analyze_invoice(
+        file=file,
+        model=model,
+        instruccion_extra=instruccion_extra,
+        ollama_timeout=ollama_timeout,
+        ollama_url=OLLAMA_URL,
+        default_model=DEFAULT_MODEL,
+    )
+
+
+@app.post("/analyze-remote")
+async def analyze_invoice_remote(
+    file: UploadFile = File(..., description="Imagen de la factura (PNG, JPG, WEBP, etc.)"),
+    model: Optional[str] = Form(
+        REMOTE_DEFAULT_MODEL, description="Nombre del modelo Ollama en el servidor remoto"
+    ),
+    instruccion_extra: Optional[str] = Form(
+        None, description="Instrucción adicional opcional para el modelo"
+    ),
+    ollama_timeout: Optional[float] = Form(
+        None,
+        description="Límite de tiempo en segundos contra Ollama. Opcional; si se omite, se usa el valor por defecto.",
+    ),
+):
+    """
+    Recibe la imagen de una factura, la analiza con Ollama en la red de Tailscale
+    (100.67.178.37:11434) con Gemma 4 y devuelve un Excel (.xlsx).
+    """
+    return await _analyze_invoice(
+        file=file,
+        model=model,
+        instruccion_extra=instruccion_extra,
+        ollama_timeout=ollama_timeout,
+        ollama_url=REMOTE_OLLAMA_URL,
+        default_model=REMOTE_DEFAULT_MODEL,
     )
 
 
